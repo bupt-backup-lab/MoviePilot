@@ -1,0 +1,160 @@
+name: Build Android Chroot Alpine (aarch64 musl)
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: '是否发布到 GitHub Releases'
+        required: false
+        type: boolean
+        default: true
+      publish_ghcr:
+        description: '是否推送 Alpine ARM64 镜像到 GitHub Packages (GHCR)'
+        required: false
+        type: boolean
+        default: true
+  push:
+    branches:
+      - android-chroot-alpine
+    paths:
+      - 'scripts/alpine/**'
+      - '.github/workflows/build-musl-alpine.yml'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'version.py'
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: build-musl-alpine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-alpine-aarch64:
+    runs-on: ubuntu-latest
+    name: Build Alpine AArch64 Musl Bundle
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: linux/arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build inside Alpine aarch64 container
+        run: |
+          docker run --rm \
+            --platform linux/arm64 \
+            -v "${{ github.workspace }}:/workspace" \
+            alpine:3.21 \
+            sh -c "
+              set -eu
+              apk update
+              apk add --no-cache bash curl tar zstd gcc musl-dev linux-headers git jq unzip
+              chmod +x /workspace/scripts/alpine/build-bundle.sh
+              /workspace/scripts/alpine/build-bundle.sh /workspace/dist/moviepilot-v3-alpine-aarch64.tar.gz
+              chmod -R a+rw /workspace/dist
+            "
+
+      - name: Verify SHA256 checksum
+        run: |
+          cd dist
+          sha256sum -c moviepilot-v3-alpine-aarch64.tar.gz.sha256
+          cat moviepilot-v3-alpine-aarch64.tar.gz.sha256
+
+      - name: Read Version Metadata
+        id: meta_info
+        run: |
+          app_version=$(grep "APP_VERSION" version.py | cut -d"'" -f2)
+          frontend_version=$(grep "FRONTEND_VERSION" version.py | cut -d"'" -f2)
+          echo "app_version=$app_version" >> "$GITHUB_OUTPUT"
+          echo "frontend_version=$frontend_version" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: moviepilot-${{ steps.meta_info.outputs.app_version }}-alpine-aarch64
+          path: dist/moviepilot-v3-alpine-aarch64.tar.gz*
+          retention-days: 14
+
+      - name: Docker Meta (GHCR)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_ghcr == true }}
+        id: ghcr_meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ghcr.io/${{ github.repository }}-alpine
+          tags: |
+            type=raw,value=${{ steps.meta_info.outputs.app_version }}-alpine-aarch64
+            type=raw,value=alpine-aarch64-latest
+
+      - name: Login to GitHub Container Registry
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_ghcr == true }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push Alpine Image to GHCR
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_ghcr == true }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: scripts/alpine/Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: ${{ steps.ghcr_meta.outputs.tags }}
+          labels: ${{ steps.ghcr_meta.outputs.labels }}
+          build-args: |
+            BUNDLE_ARCHIVE=dist/moviepilot-v3-alpine-aarch64.tar.gz
+
+      - name: Create GitHub Release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release == true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta_info.outputs.app_version }}-alpine-aarch64
+          name: "MoviePilot ${{ steps.meta_info.outputs.app_version }} (Android Chroot Alpine aarch64)"
+          body: |
+            ### MoviePilot ${{ steps.meta_info.outputs.app_version }} — Android Chroot Alpine (aarch64-musl) 便携运行包
+
+            **适配环境**：
+            - 架构：`aarch64` (ARM64)
+            - 系统：Alpine Linux (musl libc 3.x)
+            - 内核：兼容 Android Chroot Linux 3.18+ 及更高版本
+
+            **包内已包含**：
+            - 独立 Python 3.14 (`aarch64-unknown-linux-musl`) 与配套 `uv` (`python/bin/uv`)
+            - 基于 `uv.lock` (`runtime-standard`) 锁定的全部兼容依赖，已验证 `uv pip check` 与依赖探针
+            - `playwright` / `cloakbrowser` musl 兼容桩及 `.dist-info` 元数据
+            - musl 预编译的 CJK 全文检索扩展 (`python/lib/moviepilot/libfts5_cjk.so`)
+            - 预置 MoviePilot-Frontend (${{ steps.meta_info.outputs.frontend_version }}) Web 前端
+            - 预置官方站点规则与内置插件
+            - 一键启停管理脚本 (`start.sh`, `stop.sh`, `status.sh`) 与轻量前端反代 (`frontend_server.py`)
+
+            **Android Chroot Alpine 快速使用**：
+            ```sh
+            # 1. 安装基础运行依赖
+            apk add --no-cache bash curl gcompat ca-certificates tzdata
+
+            # 2. 解压并启动
+            mkdir -p /opt/moviepilot && cd /opt/moviepilot
+            tar -xzf moviepilot-v3-alpine-aarch64.tar.gz
+            ./start.sh
+            ```
+
+            **可选 GitHub Packages (GHCR ARM64 镜像)**：
+            `ghcr.io/${{ github.repository }}-alpine:${{ steps.meta_info.outputs.app_version }}-alpine-aarch64`
+
+            详细修改说明、使用教程、能力边界与上游同步方法请见仓库文档 `docs/android-chroot-alpine.md`。
+          files: |
+            dist/moviepilot-v3-alpine-aarch64.tar.gz
+            dist/moviepilot-v3-alpine-aarch64.tar.gz.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

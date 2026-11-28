@@ -1,0 +1,48 @@
+worker_processes auto;
+pid ${CONFIG_DIR}/nginx.pid;
+error_log ${CONFIG_DIR}/logs/nginx_error.log warn;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    sendfile on;
+    keepalive_timeout 65;
+    client_max_body_size 50m;
+
+    access_log ${CONFIG_DIR}/logs/nginx_access.log;
+
+    server {
+        listen ${NGINX_PORT};
+        server_name _;
+
+        root ${ROOT_DIR}/public;
+        index index.html;
+
+        location / {
+            try_files $uri $uri/ /index.html;
+        }
+
+        location /api/ {
+            proxy_pass http://127.0.0.1:${PORT}/api/;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_buffering off;
+            proxy_read_timeout 180s;
+        }
+
+        location /cookiecloud/ {
+            proxy_pass http://127.0.0.1:${PORT}/cookiecloud/;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_read_timeout 60s;
+        }
+    }
+}
